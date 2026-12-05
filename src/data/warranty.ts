@@ -8,7 +8,8 @@ export type WarrantyBlock = {
   name: string;
   shortName: string;
   years: number;
-  miles: number;
+  /** Mileage limit, or null when the block has no mileage limit (time only) */
+  miles: number | null;
   description: string;
   color: string;
 };
@@ -108,13 +109,13 @@ export function blocksForModel(model: VehicleModel): WarrantyBlock[] {
       color: 'red',
     },
     {
-      id: 'paint',
-      name: 'Paint / corrosion (typical)',
-      shortName: 'Paint & rust',
-      years: 4,
-      miles: 50_000,
+      id: 'body-rust',
+      name: 'Body Rust Limited Warranty',
+      shortName: 'Body rust-through',
+      years: 12,
+      miles: null,
       description:
-        'Paint and body rust-through warranties often align with the basic 4 yr / 50k mi style limit (confirm your booklet).',
+        'Covers rust-through (perforation) of body panels for 12 years with no mileage limit, so it always ends on the calendar date. Paint defects are covered under the Basic Vehicle Limited Warranty, not here.',
       color: 'amber',
     },
   ];
@@ -133,24 +134,26 @@ export type DualClockStatus = {
   block: WarrantyBlock;
   /** Calendar end date */
   calendarEnd: Date;
-  /** Miles remaining until mile limit (can be negative if over) */
+  /** Miles remaining until mile limit (negative if over; Infinity if no mile limit) */
   milesRemaining: number;
   /** Days remaining until calendar end (can be negative) */
   daysRemaining: number;
   /** Which limit hits first if continuing at milesPerYear */
   firstLimit: 'calendar' | 'miles' | 'tied' | 'expired';
   firstLimitLabel: string;
-  /** Date when mile limit is projected to hit at current pace */
+  /** Date when mile limit is projected to hit at current pace (null if no mile limit, 0 mi/yr, or already past) */
   milesEndProjected: Date | null;
-  /** Whichever-first end date under current utilization */
-  expiresOn: Date;
+  /** Whichever-first end date; null when it ended on miles on an unknown past date */
+  expiresOn: Date | null;
+  /** Which clock ended the block, if expired */
+  endedBy: 'miles' | 'calendar' | null;
   /** 0–100 remaining on the tighter limit */
   percentRemaining: number;
-  /** Miles you can still drive per year to “align” both clocks to expire together */
+  /** Miles per year that would make both clocks expire together */
   balanceMilesPerYear: number | null;
   /** Status chip */
   status: 'active' | 'expiring' | 'expired';
-  /** Human: “Miles first by ~X months” etc. */
+  /** Human-readable insight */
   insight: string;
 };
 
@@ -170,6 +173,9 @@ function addDays(d: Date, days: number): Date {
   return x;
 }
 
+/** Projections further out than this are shown as "beyond" rather than a date */
+const MAX_PROJECTION_YEARS = 50;
+
 export function resolveModel(input: VehicleInput): VehicleModel {
   const base =
     VEHICLE_MODELS.find((m) => m.id === input.modelId) ?? VEHICLE_MODELS[0];
@@ -182,101 +188,106 @@ export function resolveModel(input: VehicleInput): VehicleModel {
   return base;
 }
 
+/** Today at local noon, so date math is not thrown off by time of day */
+export function today(): Date {
+  const d = new Date();
+  d.setHours(12, 0, 0, 0);
+  return d;
+}
+
+/** True when the ISO date is after today */
+export function isFutureDate(iso: string): boolean {
+  const p = parseISODate(iso);
+  return !!p && p.getTime() > today().getTime();
+}
+
 export function computeDualClocks(
   input: VehicleInput,
-  asOf: Date = new Date(),
+  asOf: Date = today(),
 ): DualClockStatus[] {
   const purchase =
     parseISODate(input.purchaseDate) ??
     parseISODate(DEFAULT_INPUT.purchaseDate) ??
-    new Date();
+    asOf;
   const model = resolveModel(input);
   const blocks = blocksForModel(model);
-  const milesNow = Math.max(0, input.currentMiles);
-  const mpy = Math.max(1, input.milesPerYear);
+  const milesNow = Math.max(0, Number.isFinite(input.currentMiles) ? input.currentMiles : 0);
+  const mpy = Math.max(0, Number.isFinite(input.milesPerYear) ? input.milesPerYear : 0);
 
   return blocks.map((block) => {
     const calendarEnd = addYears(purchase, block.years);
     const daysRemaining = daysBetween(asOf, calendarEnd);
-    const milesRemaining = block.miles - milesNow;
-
-    // Projected date when odometer hits mile limit at constant mpy
-    let milesEndProjected: Date | null = null;
-    if (milesRemaining > 0) {
-      const yearsToMiles = milesRemaining / mpy;
-      milesEndProjected = addDays(asOf, yearsToMiles * 365.25);
-    } else {
-      milesEndProjected = asOf; // already past
-    }
+    const hasMileLimit = block.miles != null;
+    const milesRemaining = hasMileLimit ? (block.miles as number) - milesNow : Infinity;
 
     const calExpired = daysRemaining < 0;
-    const miExpired = milesRemaining <= 0;
+    const miExpired = hasMileLimit && milesRemaining <= 0;
     const expired = calExpired || miExpired;
 
+    // Projected date when odometer hits the mile limit at constant pace
+    let milesEndProjected: Date | null = null;
+    if (hasMileLimit && !miExpired && mpy > 0) {
+      const yearsToMiles = milesRemaining / mpy;
+      if (yearsToMiles <= MAX_PROJECTION_YEARS) {
+        milesEndProjected = addDays(asOf, yearsToMiles * 365.25);
+      }
+    }
+
+    // Which clock ended it (if expired)?
+    let endedBy: DualClockStatus['endedBy'] = null;
+    if (expired) {
+      if (miExpired && !calExpired) endedBy = 'miles';
+      else if (calExpired && !miExpired) endedBy = 'calendar';
+      else {
+        // Both past: estimate when the miles ran out using the projected pace
+        const daysSinceMiles = mpy > 0 ? ((milesNow - (block.miles as number)) / mpy) * 365.25 : Infinity;
+        endedBy = -daysRemaining < daysSinceMiles ? 'miles' : 'calendar';
+      }
+    }
+
     // Which hits first going forward?
-    let firstLimit: DualClockStatus['firstLimit'] = 'tied';
+    let firstLimit: DualClockStatus['firstLimit'] = 'calendar';
     if (expired) {
       firstLimit = 'expired';
-    } else if (milesEndProjected && daysRemaining > 0) {
+    } else if (milesEndProjected) {
       const daysToMiles = daysBetween(asOf, milesEndProjected);
       const delta = daysToMiles - daysRemaining;
       if (Math.abs(delta) < 14) firstLimit = 'tied';
       else if (daysToMiles < daysRemaining) firstLimit = 'miles';
       else firstLimit = 'calendar';
-    } else if (miExpired) {
-      firstLimit = 'miles';
-    } else {
-      firstLimit = 'calendar';
     }
 
     // Whichever-first expiry
-    let expiresOn = calendarEnd;
+    let expiresOn: Date | null = calendarEnd;
     if (expired) {
-      expiresOn =
-        calExpired && miExpired
-          ? daysRemaining < -((milesNow - block.miles) / mpy) * 365.25
-            ? calendarEnd
-            : asOf
-          : calExpired
-            ? calendarEnd
-            : asOf;
+      expiresOn = endedBy === 'calendar' ? calendarEnd : null;
     } else if (firstLimit === 'miles' && milesEndProjected) {
       expiresOn = milesEndProjected;
-    } else {
-      expiresOn = calendarEnd;
     }
 
-    // % remaining on tighter limit
+    // % remaining on the tighter limit
     const calPct = Math.max(
       0,
       Math.min(100, (daysRemaining / (block.years * 365.25)) * 100),
     );
-    const miPct = Math.max(
-      0,
-      Math.min(100, (milesRemaining / block.miles) * 100),
-    );
-    const percentRemaining = expired
-      ? 0
-      : Math.min(
-          Number.isFinite(calPct) ? calPct : 100,
-          Number.isFinite(miPct) ? miPct : 100,
-        );
+    const miPct = hasMileLimit
+      ? Math.max(0, Math.min(100, (milesRemaining / (block.miles as number)) * 100))
+      : 100;
+    const percentRemaining = expired ? 0 : Math.min(calPct, miPct);
 
-    // Miles/year that would make both clocks hit on the same day (calendar end)
-    // remaining miles / years left to calendar end
+    // Miles/year that would make both clocks hit on the calendar end date
     let balanceMilesPerYear: number | null = null;
-    if (!expired && daysRemaining > 30 && milesRemaining > 0) {
-      const yearsLeft = daysRemaining / 365.25;
-      balanceMilesPerYear = Math.round(milesRemaining / yearsLeft);
+    if (hasMileLimit && !expired && daysRemaining > 30 && milesRemaining > 0) {
+      balanceMilesPerYear = Math.round(milesRemaining / (daysRemaining / 365.25));
     }
 
     let firstLimitLabel = '';
     if (expired) {
-      firstLimitLabel = miExpired && !calExpired
-        ? 'Expired on miles'
-        : calExpired && !miExpired
-          ? 'Expired on calendar'
-          : 'Expired';
+      firstLimitLabel = endedBy === 'miles' ? 'Ended on miles' : 'Ended on calendar';
+    } else if (!hasMileLimit) {
+      firstLimitLabel = 'No mileage limit · ends on date';
+    } else if (mpy <= 0) {
+      firstLimitLabel = 'Set miles/year to project';
     } else if (firstLimit === 'miles') {
       firstLimitLabel = 'Miles hit first';
     } else if (firstLimit === 'calendar') {
@@ -285,24 +296,36 @@ export function computeDualClocks(
       firstLimitLabel = 'Nearly aligned';
     }
 
+    const mpyText = mpy.toLocaleString();
     let insight = '';
     if (expired) {
-      insight = 'This coverage block has ended under the whichever-first rule.';
+      insight =
+        endedBy === 'miles'
+          ? `This coverage ended when the odometer passed ${(block.miles as number).toLocaleString()} miles, before the ${block.years}-year date.`
+          : `This coverage ended on ${toISODateString(calendarEnd)}, the ${block.years}-year date.`;
+    } else if (!hasMileLimit) {
+      insight = `No mileage limit — coverage runs until ${toISODateString(calendarEnd)} no matter how much you drive.`;
+    } else if (mpy <= 0) {
+      insight = `Enter your expected miles per year to see which limit hits first. To use all ${Math.round(milesRemaining).toLocaleString()} remaining miles by the calendar end, you would average about ${balanceMilesPerYear?.toLocaleString() ?? '—'} mi/yr.`;
     } else if (firstLimit === 'miles' && milesEndProjected) {
       const moEarly = Math.round(
         (daysRemaining - daysBetween(asOf, milesEndProjected)) / 30.44,
       );
-      insight = `At ${mpy.toLocaleString()} mi/yr, you burn the mile limit ~${Math.max(0, moEarly)} months before the ${block.years}-year date. Drive less (about ${balanceMilesPerYear?.toLocaleString() ?? '—'} mi/yr) to align both clocks.`;
+      insight = `At ${mpyText} mi/yr, you burn the mile limit ~${Math.max(0, moEarly)} months before the ${block.years}-year date. Drive less (about ${balanceMilesPerYear?.toLocaleString() ?? '—'} mi/yr) to align both clocks.`;
     } else if (firstLimit === 'calendar') {
       const spare = milesRemaining - (daysRemaining / 365.25) * mpy;
-      insight = `At ${mpy.toLocaleString()} mi/yr, time expires first — you would have ~${Math.max(0, Math.round(spare)).toLocaleString()} miles “left” unused on this block. Drive more (~${balanceMilesPerYear?.toLocaleString() ?? '—'} mi/yr) to use the mile limit by the calendar end.`;
+      insight = `At ${mpyText} mi/yr, time expires first — you would have ~${Math.max(0, Math.round(spare)).toLocaleString()} miles “left” unused on this block. Drive more (~${balanceMilesPerYear?.toLocaleString() ?? '—'} mi/yr) to use the mile limit by the calendar end.`;
     } else {
       insight = `Your pace nearly aligns years and miles — both limits land around the same time.`;
     }
 
     let status: DualClockStatus['status'] = 'active';
     if (expired) status = 'expired';
-    else if (percentRemaining <= 15 || daysRemaining <= 90 || milesRemaining <= 3000)
+    else if (
+      percentRemaining <= 15 ||
+      daysRemaining <= 90 ||
+      (hasMileLimit && milesRemaining <= 3000)
+    )
       status = 'expiring';
 
     return {
@@ -314,6 +337,7 @@ export function computeDualClocks(
       firstLimitLabel,
       milesEndProjected,
       expiresOn,
+      endedBy,
       percentRemaining,
       balanceMilesPerYear,
       status,
@@ -351,14 +375,14 @@ export function toISODateString(d: Date): string {
   return `${y}-${mo}-${day}`;
 }
 
-export function yearsSincePurchase(purchaseDate: string, asOf = new Date()): number {
+export function yearsSincePurchase(purchaseDate: string, asOf = today()): number {
   const p = parseISODate(purchaseDate);
   if (!p) return 0;
   return Math.max(0, daysBetween(p, asOf) / 365.25);
 }
 
-export function formatDate(d: Date): string {
-  if (Number.isNaN(d.getTime())) return '—';
+export function formatDate(d: Date | null): string {
+  if (!d || Number.isNaN(d.getTime())) return '—';
   return toISODateString(d);
 }
 

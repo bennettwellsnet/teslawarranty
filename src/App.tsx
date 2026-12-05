@@ -5,10 +5,12 @@ import {
   DEFAULT_INPUT,
   formatDate,
   formatMiles,
+  isFutureDate,
   parseISODate,
   resolveModel,
   STORAGE_KEY,
   toISODateString,
+  today,
   VEHICLE_MODELS,
   yearsSincePurchase,
   type DualClockStatus,
@@ -23,11 +25,13 @@ function loadInput(): VehicleInput {
     const merged: VehicleInput = { ...DEFAULT_INPUT, ...parsed };
     if (!parseISODate(merged.purchaseDate)) {
       merged.purchaseDate = DEFAULT_INPUT.purchaseDate;
+    } else if (isFutureDate(merged.purchaseDate)) {
+      merged.purchaseDate = toISODateString(today());
     }
     if (!Number.isFinite(merged.currentMiles) || merged.currentMiles < 0) {
       merged.currentMiles = DEFAULT_INPUT.currentMiles;
     }
-    if (!Number.isFinite(merged.milesPerYear) || merged.milesPerYear < 1) {
+    if (!Number.isFinite(merged.milesPerYear) || merged.milesPerYear < 0) {
       merged.milesPerYear = DEFAULT_INPUT.milesPerYear;
     }
     return merged;
@@ -52,6 +56,7 @@ function splitDate(iso: string): { y: number; m: number; d: number } {
 export default function App() {
   const [input, setInput] = useState<VehicleInput>(loadInput);
   const [selectedId, setSelectedId] = useState('basic');
+  const [dateNote, setDateNote] = useState('');
   const parts = splitDate(input.purchaseDate);
 
   useEffect(() => {
@@ -81,7 +86,19 @@ export default function App() {
     const dim = new Date(next.y, next.m, 0).getDate();
     next.d = Math.min(Math.max(1, next.d), dim);
     const iso = buildISODate(next.y, next.m, next.d);
-    if (parseISODate(iso)) set('purchaseDate', iso);
+    setPurchaseDate(iso);
+  };
+
+  /** Accept a delivery date, clamping future dates to today */
+  const setPurchaseDate = (iso: string) => {
+    if (!parseISODate(iso)) return;
+    if (isFutureDate(iso)) {
+      set('purchaseDate', toISODateString(today()));
+      setDateNote('Delivery date can’t be in the future — set to today.');
+    } else {
+      set('purchaseDate', iso);
+      setDateNote('');
+    }
   };
 
   const basic = clocks.find((c) => c.block.id === 'basic');
@@ -214,7 +231,7 @@ export default function App() {
                 }
                 onChange={(e) => {
                   const v = e.target.value;
-                  if (v && parseISODate(v)) set('purchaseDate', v);
+                  if (v) setPurchaseDate(v);
                 }}
               />
             </label>
@@ -226,6 +243,9 @@ export default function App() {
                   : '— choose month / day / year'}
               </span>
             </p>
+            {dateNote && (
+              <p className="mt-1 text-[11px] text-amber-200/80">{dateNote}</p>
+            )}
           </div>
 
           <Field label="Current odometer (miles)">
@@ -248,21 +268,27 @@ export default function App() {
           <Field label="Expected miles per year (for projections)">
             <input
               type="number"
-              min={1}
+              min={0}
               inputMode="numeric"
               className="input"
               value={input.milesPerYear}
               onChange={(e) => {
                 const n =
-                  e.target.value === '' ? 1 : Number(e.target.value);
+                  e.target.value === '' ? 0 : Number(e.target.value);
                 set(
                   'milesPerYear',
-                  Number.isFinite(n) ? Math.max(1, n) : 1,
+                  Number.isFinite(n) ? Math.max(0, n) : 0,
                 );
               }}
             />
             <p className="mt-1 text-[11px] text-slate-500">
               Used to project which limit hits first and the “balance” pace.
+              {input.milesPerYear <= 0 && (
+                <span className="text-amber-200/80">
+                  {' '}
+                  Enter a number above 0 to see projections.
+                </span>
+              )}
             </p>
           </Field>
         </div>
@@ -309,7 +335,11 @@ export default function App() {
             />
             <Stat
               label="Pace"
-              value={`${(input.milesPerYear / 1000).toFixed(0)}k/yr`}
+              value={
+                input.milesPerYear > 0
+                  ? `${input.milesPerYear.toLocaleString()}/yr`
+                  : 'Not set'
+              }
             />
           </div>
         </div>
@@ -317,7 +347,11 @@ export default function App() {
 
       <section className="mb-6 grid gap-4 md:grid-cols-2">
         {basic && (
-          <GlanceCard title="4 yr · 50,000 mi" status={basic} accent="sky" />
+          <GlanceCard
+            title={`${basic.block.years} yr · ${basic.block.miles?.toLocaleString() ?? 'unlimited'} mi`}
+            status={basic}
+            accent="sky"
+          />
         )}
         {powertrain && (
           <GlanceCard
@@ -347,7 +381,9 @@ export default function App() {
                     {c.block.shortName}
                   </div>
                   <div className="mt-0.5 text-xs text-slate-400">
-                    {c.block.years} yr or {c.block.miles.toLocaleString()} mi
+                    {c.block.miles != null
+                      ? `${c.block.years} yr or ${c.block.miles.toLocaleString()} mi`
+                      : `${c.block.years} yr · no mileage limit`}
                   </div>
                 </div>
                 <StatusChip status={c} />
@@ -541,20 +577,28 @@ function GlanceCard({
             {formatDate(status.calendarEnd)}
           </div>
           <div className="text-[11px] text-slate-400">
-            {status.daysRemaining >= 0
-              ? `${Math.round(status.daysRemaining)} days left`
-              : `${Math.round(-status.daysRemaining)} days ago`}
+            {status.endedBy === 'miles'
+              ? 'Not reached — ended on miles'
+              : status.daysRemaining >= 0
+                ? `${Math.round(status.daysRemaining)} days left`
+                : `${Math.round(-status.daysRemaining)} days ago`}
           </div>
         </div>
         <div className="rounded-xl bg-black/30 px-3 py-2">
           <div className="text-[10px] text-slate-500">Miles left</div>
           <div className="font-medium tabular-nums text-white">
-            {status.milesRemaining > 0
-              ? formatMiles(status.milesRemaining)
-              : 'Limit reached'}
+            {status.block.miles == null
+              ? 'No limit'
+              : status.milesRemaining > 0
+                ? formatMiles(status.milesRemaining)
+                : 'Limit reached'}
           </div>
           <div className="text-[11px] text-slate-400">
-            of {status.block.miles.toLocaleString()} mi cap
+            {status.block.miles == null
+              ? 'time-only coverage'
+              : status.milesRemaining > 0
+                ? `of ${status.block.miles.toLocaleString()} mi cap`
+                : `over by ${Math.round(-status.milesRemaining).toLocaleString()} mi`}
           </div>
         </div>
       </div>
@@ -579,7 +623,8 @@ function DetailPanel({
   input: VehicleInput;
 }) {
   const { block } = status;
-  const linearPace = Math.round(block.miles / block.years);
+  const linearPace =
+    block.miles != null ? Math.round(block.miles / block.years) : null;
 
   return (
     <div>
@@ -594,35 +639,53 @@ function DetailPanel({
       <div className="mt-4 grid gap-2 sm:grid-cols-2">
         <Tile
           label="Limit"
-          value={`${block.years} years or ${block.miles.toLocaleString()} mi`}
+          value={
+            block.miles != null
+              ? `${block.years} years or ${block.miles.toLocaleString()} mi`
+              : `${block.years} years, no mileage limit`
+          }
         />
         <Tile
           label="Whichever first ends"
-          value={formatDate(status.expiresOn)}
+          value={
+            status.expiresOn
+              ? `${status.status === 'expired' ? 'Ended ' : ''}${formatDate(status.expiresOn)}`
+              : 'Ended on miles (date not tracked)'
+          }
         />
         <Tile
           label="Calendar remaining"
           value={
-            status.daysRemaining >= 0
-              ? `${Math.round(status.daysRemaining)} days`
-              : 'Past calendar limit'
+            status.endedBy === 'miles'
+              ? 'Not applicable — ended on miles'
+              : status.daysRemaining >= 0
+                ? `${Math.round(status.daysRemaining)} days`
+                : 'Past calendar limit'
           }
         />
         <Tile
           label="Miles remaining"
           value={
-            status.milesRemaining > 0
-              ? formatMiles(status.milesRemaining)
-              : 'Past mile limit'
+            block.miles == null
+              ? 'No mileage limit'
+              : status.milesRemaining > 0
+                ? formatMiles(status.milesRemaining)
+                : `Over limit by ${formatMiles(-status.milesRemaining)}`
           }
         />
         <Tile
           label="Linear pace (full term)"
-          value={`${linearPace.toLocaleString()} mi/year`}
+          value={
+            linearPace != null ? `${linearPace.toLocaleString()} mi/year` : '—'
+          }
         />
         <Tile
           label="Your projected pace"
-          value={`${input.milesPerYear.toLocaleString()} mi/year`}
+          value={
+            input.milesPerYear > 0
+              ? `${input.milesPerYear.toLocaleString()} mi/year`
+              : 'Not set'
+          }
         />
       </div>
 
@@ -632,7 +695,7 @@ function DetailPanel({
       <div className="mt-3 space-y-3">
         <DualBar
           label="Calendar"
-          usedLabel={`${Math.max(0, block.years - status.daysRemaining / 365.25).toFixed(1)} yr used`}
+          usedLabel={`${Math.min(block.years, Math.max(0, block.years - status.daysRemaining / 365.25)).toFixed(1)} yr used`}
           remainLabel={
             status.daysRemaining >= 0
               ? `${(status.daysRemaining / 365.25).toFixed(1)} yr left`
@@ -647,23 +710,27 @@ function DetailPanel({
           )}
           color="bg-sky-400"
         />
-        <DualBar
-          label="Miles"
-          usedLabel={`${Math.min(block.miles, input.currentMiles).toLocaleString()} mi used`}
-          remainLabel={
-            status.milesRemaining > 0
-              ? `${Math.round(status.milesRemaining).toLocaleString()} left`
-              : 'Done'
-          }
-          pctUsed={Math.min(
-            100,
-            Math.max(0, (input.currentMiles / block.miles) * 100),
-          )}
-          color="bg-red-400"
-        />
+        {block.miles != null && (
+          <DualBar
+            label="Miles"
+            usedLabel={`${input.currentMiles.toLocaleString()} mi used`}
+            remainLabel={
+              status.milesRemaining > 0
+                ? `${Math.round(status.milesRemaining).toLocaleString()} left`
+                : `Over by ${Math.round(-status.milesRemaining).toLocaleString()}`
+            }
+            pctUsed={Math.min(
+              100,
+              Math.max(0, (input.currentMiles / block.miles) * 100),
+            )}
+            color="bg-red-400"
+          />
+        )}
       </div>
 
-      {status.balanceMilesPerYear != null && status.status !== 'expired' && (
+      {status.balanceMilesPerYear != null &&
+        status.status !== 'expired' &&
+        input.milesPerYear > 0 && (
         <div className="mt-5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
           <div className="text-xs font-semibold uppercase tracking-wide text-emerald-300">
             Align both clocks
